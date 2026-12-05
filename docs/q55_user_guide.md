@@ -24,6 +24,7 @@ q55 release                                        # done: release the board for
 | `q55 status` | Shows the loaded bitstream, the current board holder, the queues and recent events. |
 | `q55 access <bit> [-t <min>] [-pci]` | Queues an access request and returns. When your turn comes, you hold the board. Loads `<bit>` first if needed. |
 | `q55 prog <bit> [-t <min>] [-pci]` | Only queues a load of `<bit>`. It doesn't give you the board. |
+| `q55 use <bit> [-pci]` | Uses the board now without reserving it. Granted only when `<bit>` is already loaded (with the PCIe link up for `-pci`) and nobody holds, waits for or loads the board. Never loads and never queues. Your use ends at once, with no notice, when anyone queues. See below. |
 | `q55 release` | Ends your turn now, even before your `-t` is over: releases your board access, ends the allocation window of your bitstream, and cancels your waiting access requests. |
 | `q55 -h` | Help. |
 
@@ -47,6 +48,22 @@ You don't need sudo.
 - If someone else holds the board on the same bitstream after you, the PCIe devices are moved to them.
 - If the bitstream is already loaded without `-pci`, a `-pci` request reloads it.
 - The next load of any bitstream takes the PCIe link down again, so the PCIe devices disappear.
+
+## Using the board without a reservation (`q55 use`)
+
+For short or automated jobs that should never keep anyone waiting:
+
+```
+q55 use <path_to_the_loaded_bitstream> -pci     # GRANTED (unreserved), or NOT GRANTED with the reason
+<your own commands>                              # stop as soon as q55 status no longer shows you as holder
+q55 release
+```
+
+- `q55 use` never loads a bitstream and never queues. If the board isn't plainly free, it answers `NOT GRANTED` and nothing changes.
+- `q55 status` shows `unreserved (q55 use , ends when anyone queues)` on the `Access holder` line.
+- When anyone runs `q55 access` or `q55 prog`, your use ends at once. Watch `q55 status`, stop your program and close the card.
+- A load never starts while the card is open: before it removes the card from the PCIe bus, the load waits up to 60 s for
+  every process to close it, and is refused if one doesn't. So close the card quickly, or the other user's load fails.
 
 ## Working with the board (`q55 access`)
 
@@ -92,6 +109,11 @@ Messages you may see when you ask for a bitstream:
 | `LOADING` / `PENDING` | It is being loaded now, or is already in the load queue. |
 
 ## Rules
+
+- Close the card (exit your program) before you run `q55 release`, and as soon as your access or use ends.
+  A load removes the card from the PCIe bus; on 2026-12-05 a removal while a program still had the card open
+  crashed the driver and the card was down for every user. Loads now wait for the card to be closed and are refused
+  otherwise.
 
 - **Always go through `q55 access`.** The board and its devices aren't locked. Use the board only while
   `q55 status` shows you as the access holder. Anyone else who uses it disturbs whoever holds the board.

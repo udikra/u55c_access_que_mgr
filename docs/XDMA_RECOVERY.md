@@ -57,3 +57,20 @@ rebuilt for 6.17.0-35-generic. A fresh q55 `-pci` programming cycle completed;
 could read/write H2C. The profile10009 smoke-A-B-A run verified all three jobs
 and its independent returned-data audit passed without manual PCIe recovery.
 These are operator-reported results, not a general hardware qualification.
+
+## A PCIe function left half removed (2026-12-05)
+
+Symptom: every load fails at once with `PCIe: ... has no remove file` (before this change:
+`tee: '/sys/bus/pci/devices/0000:4e:00.1/remove': Permission denied`), `lspci -d 10ee:` shows only
+`4e:00.1`, and `dmesg` has an Oops in `xocl` during a remove (`kds_del_cu`) followed by
+`kernfs_put: 0000:4e:00.1/remove: released with incorrect active_ref`.
+
+Cause: the PCIe function was removed while a process still had it open, and the driver crashed in
+its remove. The kernel had already deleted the function's `remove` file, and the task that crashed
+still holds the PCI rescan/remove lock and the device locks, so no rescan or remove can finish.
+
+Fix: a reboot. It was also recovered without a reboot on 2026-12-05 with a small kernel module
+that released the dead task's locks and finished the removal with xocl's remove callback disabled,
+then `echo 1 > /sys/bus/pci/rescan`; after such a repair, don't unload xocl or xclmgmt until the
+next reboot. `program.sh` now waits for the card to be closed before any removal, so this should
+not happen again.

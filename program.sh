@@ -14,6 +14,7 @@
 # Run as a user with sudo (enics). The card's PCIe link drops while the FPGA
 # is reprogrammed. An unexpected link-down hung the lab machine on 2026-10-25,
 # so before loading this script:
+#   0. waits until no process has the card open (card_users.py) , else refuses the load,
 #   1. removes any Xilinx PCIe function from the bus,
 #   2. on the slot's upstream port (bridge): masks the AER Surprise Down error,
 #      turns off SERR reporting, and sets Link Disable, so the link goes down
@@ -143,8 +144,33 @@ if [ "$mode" = up ]; then
     exit 0
 fi
 
+# Never remove a PCIe function while a process has the card open: on 2026-12-05 a load removed
+# 0000:4e:00.1 while a client still had it open, the xocl driver crashed in its remove (kds_del_cu)
+# and the card was down for every user. Waits up to Q55_CLOSE_WAIT_SEC (default 60) for every
+# process to close the card (open files and memory maps of its device nodes and BAR files), then
+# refuses the load and names who still has it open.
+CLOSE_WAIT_SEC=${Q55_CLOSE_WAIT_SEC:-60}
+wait_card_closed() {
+    local devs users="" i
+    devs=$(card_devs)
+    [ -n "$devs" ] || return 0
+    for i in $(seq 0 "$CLOSE_WAIT_SEC"); do
+        users=$($SUDO python3 "$here/card_users.py" $devs) || { echo "PCIe: cannot check who has the card open, load refused" >&2; return 1; }
+        [ -z "$users" ] && return 0
+        [ "$i" = 0 ] && echo "PCIe: waiting up to ${CLOSE_WAIT_SEC} s for the card to be closed (pid user command): $(echo $users)"
+        [ "$i" = "$CLOSE_WAIT_SEC" ] || sleep 1
+    done
+    echo "PCIe: the card is still open after ${CLOSE_WAIT_SEC} s, load refused (removing it now can crash the driver):" >&2
+    echo "$users" | sed 's/^/PCIe:   /' >&2
+    return 1
+}
+wait_card_closed
+
 for dev in $(card_devs); do
     if [ "$(cat "$dev/vendor")" = "0x10ee" ]; then
+        # A function without a remove file is left over from a removal that never finished
+        # (a driver crash during remove): the kernel needs recovery before any load
+        [ -e "$dev/remove" ] || { echo "PCIe: $(basename "$dev") has no remove file: a removal that never finished (driver crash), the card needs recovery , see docs/XDMA_RECOVERY.md" >&2; exit 1; }
         echo "PCIe: removing $(basename "$dev") ($(cat "$dev/device"))"
         echo 1 | $SUDO tee "$dev/remove" > /dev/null
     fi

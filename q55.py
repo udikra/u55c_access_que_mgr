@@ -7,6 +7,9 @@
 #   q55 access <bitstream> [-t <minutes>] [-pci]        queue an access request for exclusive board access , loads the bitstream if needed
 #                                                       -pci : bring the PCIe link up after the load , and give the
 #                                                       user access to the card's PCIe devices
+#   q55 use    <bitstream> [-pci]                       use the board now without reserving it : only when <bitstream> is
+#                                                       already loaded and nobody holds , waits for or loads the board ;
+#                                                       never loads , ends at once when anyone queues (q55 release when done)
 #   q55 status                                          queue status
 #   q55 release                                         end your turn : release your board access , end your bitstream
 #                                                       allocation window , cancel your waiting access requests
@@ -123,7 +126,8 @@ class Mgr :
       a = self.active
       if a is None or self.window_left() <= 0 :
          return True
-      others = [w for w in self.waiters + [self.holder] if w and self.fits(w) and w['user'] != a['user']]
+      others = [w for w in self.waiters + [self.holder]
+                if w and not w.get('unreserved') and self.fits(w) and w['user'] != a['user']]
       return self.loads[0]['user'] == a['user'] and not others
 
    def same_file(self, e, path, ver, pcie) :
@@ -282,6 +286,12 @@ class Mgr :
    def tick(self) :
       now = time.monotonic()
       h = self.holder
+      if h and h.get('unreserved') and (self.stopping or self.loads or self.waiters or self.loading) :
+         # q55 use : the board was free , and it is not reserved , so anyone who queues gets it.
+         # The next load (program.sh) waits until the card is closed before it removes the PCIe functions.
+         self.event('Unreserved use of %s ended after %s (%s)' % (h['user'],dur(now - h['granted_at']),
+                    'the queue manager is shutting down' if self.stopping else 'another user queued'))
+         self.holder = h = None
       if h :
          a = self.active
          contention = self.load_due() or any(self.fits(w) for w in self.waiters)
@@ -388,7 +398,9 @@ class Mgr :
          L.append('Loading now      : %s (requested by %s%s)' % (self.loading['path'],self.loading['user'],
                   ' , -pci' if self.loading['pcie'] else ''))
       h = self.holder
-      if h :
+      if h and h.get('unreserved') :
+         L.append('Access holder    : %s , since %s , unreserved (q55 use , ends when anyone queues)' % (h['user'],hhmm(h['granted_at'])))
+      elif h :
          s = 'Access holder    : %s , since %s , minimum %g min' % (h['user'],hhmm(h['granted_at']),h['t'])
          if h['warned_at'] is not None :
             s += ' , revoked in %s' % dur(h['warned_at'] + GRACE_SEC - now)
@@ -437,6 +449,12 @@ class Mgr :
                with self.cv :
                   msg = self.release(user,uid in (0,os.getuid()))
                send(conn,'end',msg)
+            elif cmd == 'use' :
+               if len(fds) != 1 :
+                  raise Refused('no bitstream file received')
+               with self.cv :
+                  msg = self.use(user,req['path'],fds[0],bool(req.get('pcie')))
+               send(conn,'end',msg)
             elif cmd in ('prog','access') :
                if len(fds) != 1 :
                   raise Refused('no bitstream file received')
@@ -457,6 +475,40 @@ class Mgr :
          send(conn,'error','queue manager internal error: %r' % x)
       finally :
          conn.close()
+
+   def use(self, user, path, fd, pcie) :
+      # q55 use : the board now , without reserving it. Granted only when the board is plainly free :
+      # <path> is the active bitstream (with the PCIe link up if -pci) , and nobody holds , waits for or
+      # loads the board. Never loads and never queues. The use ends at once when anyone queues (tick).
+      # Called with the lock held.
+      if self.stopping :
+         raise Refused('the queue manager is shutting down')
+      st = os.fstat(fd)
+      ver = (st.st_size, st.st_mtime_ns)
+      h = self.holder
+      if h and h['user'] == user and h.get('unreserved') and h['path'] == path :
+         return 'You already use the board without a reservation (since %s)' % hhmm(h['granted_at'])
+      a = self.active
+      why = None
+      if not self.same_file(a,path,ver,pcie) :
+         why = '%s is not the active bitstream%s , and q55 use never loads' % (path,' with the PCIe link up' if pcie else '')
+      elif h :
+         why = '%s holds the board' % h['user']
+      elif self.loading or self.loads :
+         why = 'a bitstream load is queued or running'
+      elif self.waiters :
+         why = '%d user(s) wait for the board' % len(self.waiters)
+      if why :
+         raise Refused('NOT GRANTED: %s. Nothing was queued.\n\n%s' % (why,self.status_text()))
+      now = time.monotonic()
+      self.holder = dict(user=user, path=path, t=0, pcie=pcie, req_at=now, granted_at=now, warned_at=None, unreserved=True)
+      self.event('Unreserved use granted to %s (%s)' % (user,path))
+      if a['pcie'] and user != a['user'] :
+         threading.Thread(target=self.pcie_grant,args=(user,),daemon=True).start()
+      self.cv.notify_all()
+      return ('GRANTED (unreserved): use the board now. Your use ends at once , with no notice , when anyone queues '
+              'an access or a load : watch q55 status , stop and close the card when you are no longer the holder , '
+              'and run q55 release when you are done.')
 
    def access(self, user, path, t, pcie, load_msg) :
       # Queues an access request in the manager , the client doesn't wait for it. Called with the lock held.
@@ -588,7 +640,7 @@ def simple_cmd(req, bit=None) :
 def main() :
    # The manager commands are listed in the help only for the manager user (and root)
    mgr = os.getuid() == 0 or pwd.getpwuid(os.getuid()).pw_name == MGR_USER
-   ops = ['prog','access','status','release'] + (['server','shutdown'] if mgr else [])
+   ops = ['prog','access','use','status','release'] + (['server','shutdown'] if mgr else [])
    ap = argparse.ArgumentParser(prog='q55',description='Alveo U55C board access queue manager')
    sub = ap.add_subparsers(dest='op',required=True,metavar='{%s}' % ','.join(ops))
    def mgr_help(hlp) :
@@ -603,6 +655,11 @@ def main() :
       p.add_argument('-pci',action='store_true',
                      help='for bitstreams with a PCIe core : bring the PCIe link up after the load and give you '
                           'access to the card\'s PCIe devices (BAR files and /dev/xdma*)')
+   p = sub.add_parser('use',help='<bitstream> [-pci] : use the board now without reserving it , only when <bitstream> is '
+                                 'already loaded and nobody holds , waits for or loads the board ; never loads , ends '
+                                 'at once when anyone queues')
+   p.add_argument('bitstream')
+   p.add_argument('-pci',action='store_true',help='the bitstream must be active with the PCIe link up')
    sub.add_parser('status',help='queue status')
    sub.add_parser('release',help='end your turn now (even before -t is over) : release your board access , '
                                  'end the allocation window of your bitstream and cancel your waiting access requests')
@@ -615,6 +672,7 @@ def main() :
 
    if args.op == 'server'     : server()
    elif args.op in ('prog','access') : simple_cmd({'cmd':args.op,'t':args.t,'pcie':args.pci},args.bitstream)
+   elif args.op == 'use' : simple_cmd({'cmd':'use','pcie':args.pci},args.bitstream)
    else : simple_cmd({'cmd':args.op})
 
 if __name__ == '__main__' :

@@ -152,7 +152,7 @@ First copy the files, under your own lab account, to your workspace `/home/enics
 # on Windows (Git Bash), in the repository folder. LAB_USER is your account on the lab machine:
 LAB_USER=<your lab account>
 ssh $LAB_USER@<lab-machine> mkdir -p /home/enics/users_workspace/$LAB_USER/q55_files
-scp q55 q55.py program.sh ensure_xdma.py jtag_program.tcl README.md $LAB_USER@<lab-machine>:/home/enics/users_workspace/$LAB_USER/q55_files/
+scp q55 q55.py program.sh card_users.py ensure_xdma.py jtag_program.tcl README.md $LAB_USER@<lab-machine>:/home/enics/users_workspace/$LAB_USER/q55_files/
 
 # on the lab machine, logged in as your own account:
 su - enics -c "mkdir -p ~/u55c_server && cp /home/enics/users_workspace/$USER/q55_files/* ~/u55c_server/"
@@ -167,8 +167,8 @@ After `su - enics`, `$USER` is `enics`.
 cd ~/u55c_server
 sudo install -d -m 755 /opt/q55
 sudo install -m 755 q55 q55.py program.sh /opt/q55/
-sudo install -m 644 jtag_program.tcl ensure_xdma.py /opt/q55/
-sudo sed -i 's/\r$//' /opt/q55/q55 /opt/q55/q55.py /opt/q55/program.sh /opt/q55/ensure_xdma.py /opt/q55/jtag_program.tcl                  # strip Windows line endings, if any
+sudo install -m 644 jtag_program.tcl ensure_xdma.py card_users.py /opt/q55/
+sudo sed -i 's/\r$//' /opt/q55/q55 /opt/q55/q55.py /opt/q55/program.sh /opt/q55/ensure_xdma.py /opt/q55/card_users.py /opt/q55/jtag_program.tcl                  # strip Windows line endings, if any
 sudo ln -sf /opt/q55/q55 /usr/local/bin/q55
 ```
 
@@ -236,6 +236,10 @@ q55 status                                           # check that you are the "A
 q55 release                                          # release the board for the next user
 ```
 
+To use the board without reserving it, only while it is free and already has your bitstream, run
+`q55 use <bitstream> [-pci]` instead of `q55 access`. It never loads or queues, and it ends at once when anyone
+queues (see docs/q55_user_guide.md).
+
 While you hold the access you can run any program, in any way, from any terminal: Python scripts,
 terminal programs, your own test environment, and so on. `q55` doesn't care what you run. It only
 makes sure nobody else is granted the board while you hold it.
@@ -253,6 +257,7 @@ If you see `the U55C queue manager is not running`, ask whoever runs the enics a
 |------|---------|
 | `q55` | The command users run. A short bash wrapper that finds its real location (following the `/usr/local/bin/q55` symlink) and runs `q55.py` from there. See below. |
 | `q55.py` | Queue manager and client (Python 3 standard library only) |
+| `card_users.py` | Lists the processes that have the card open (open files or memory maps of its device nodes and BAR files). `program.sh` runs it as root before it removes the card's PCIe functions, and refuses the load while anyone has the card open. |
 | `program.sh` | JTAG load with PCIe link disable. `--pcie USER` adds the link bring-up after the load; `--pcie-grant USER` and `--pcie-up USER` only hand over the devices or bring the link up (see How it works). `--pcie-only` only takes the link down. Based on u55c_py_access, with `sudo -n` |
 | `jtag_program.tcl` | Vivado Lab JTAG programming |
 
@@ -270,6 +275,14 @@ and the exit code reaches the terminal directly.
 - **Bitstream files:** the client opens the bitstream file and passes the open file to the
   manager (SCM_RIGHTS). The manager copies it to its private spool `/tmp/q55/spool`. This
   works even though the manager can't read users' home directories.
+- **Closed card before a load:** before it removes the card's PCIe functions, `program.sh` waits up to
+  `Q55_CLOSE_WAIT_SEC` (default 60) until no process has the card open (`card_users.py`: open files and memory maps of
+  its device nodes and BAR files), and refuses the load if one still does. A function without a `remove` file (left
+  over from a removal that never finished) also stops the load. Removing a function that a process still had open
+  crashed xocl on 2026-12-05 (`kds_del_cu`) and took the card down for every user.
+- **Unreserved use (`q55 use`):** granted only when the bitstream is active and nobody holds, waits for or loads the
+  board; never loads or queues; ends at once (no grace period) when anyone queues an access or a load, and never keeps
+  a bitstream's allocation window open for its user.
 - **Loading:** `program.sh` disables the card's PCIe link, then loads the bitstream with
   Vivado Lab (`/tools/Xilinx/2026.1/Vivado_Lab`). For `-pci` requests the manager runs
   `program.sh <bit> --pcie <user>`, which brings the link up again, and on a later access grant
@@ -280,7 +293,7 @@ and the exit code reaches the terminal directly.
   request, gets one answer and disconnects. Ending an access only changes the manager's state, and
   user processes are never signalled. The access state isn't saved, so a manager restart drops it.
 - **Test overrides (environment variables):** `Q55_DIR`, `Q55_MGR_USER`, `Q55_PROG_CMD`
-  (replaces program.sh, no sudo, called with the same arguments), `Q55_GRACE_SEC`, `Q55_STATE`, `Q55_LOG`.
+  (replaces program.sh, no sudo, called with the same arguments), `Q55_GRACE_SEC`, `Q55_CLOSE_WAIT_SEC` (program.sh), `Q55_STATE`, `Q55_LOG`.
 
 ### XDMA readiness for 10ee:9048 and 10ee:903f
 
