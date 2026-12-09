@@ -6,6 +6,8 @@
 #                                             and give USER access to its PCIe devices
 #   program.sh --pcie-grant USER              give USER access to the card's PCIe devices
 #                                             (the link is already up , no load)
+#   program.sh --pcie-revoke                  take the card's PCIe devices back (root only access),
+#                                             when nobody holds the card
 #   program.sh --pcie-up USER                 bring the PCIe link up and give USER the devices,
 #                                             no load (recovery , or test with --pcie-only first)
 #   program.sh --pcie-only                    PCIe steps only, no JTAG load: tests
@@ -29,10 +31,11 @@ set -euo pipefail
 # credential alive), so an expired credential fails instead of hanging.
 SUDO="sudo -n"
 
-usage="usage: $0 BITSTREAM.bit [--pcie USER] | --pcie-grant USER | --pcie-up USER | --pcie-only"
+usage="usage: $0 BITSTREAM.bit [--pcie USER] | --pcie-grant USER | --pcie-revoke | --pcie-up USER | --pcie-only"
 mode=load; bit=""; pcie_user=""
 case "${1:-}" in
     --pcie-only)  mode=pcie_only ;;
+    --pcie-revoke) mode=revoke ;;
     --pcie-grant) mode=grant; pcie_user="${2:?$usage}" ;;
     --pcie-up)    mode=up;    pcie_user="${2:?$usage}" ;;
     ""|-*)        echo "$usage" >&2; exit 2 ;;
@@ -136,6 +139,24 @@ pcie_up() {
 
 if [ "$mode" = grant ]; then
     grant "$pcie_user"
+    exit 0
+fi
+if [ "$mode" = revoke ]; then
+    # Back to root only: BAR files owned by root , no ACL entries on the card's device nodes
+    devs=$(card_devs)
+    [ -n "$devs" ] || { echo "PCIe: no U55C function on bus $card_bus, nothing to revoke"; exit 0; }
+    n=0
+    for dev in $devs; do
+        for f in "$dev"/resource[0-9] "$dev"/resource[0-9]_wc; do
+            [ -e "$f" ] && $SUDO chown root "$f"
+        done
+    done
+    for f in $($SUDO python3 "$here/card_users.py" --nodes $devs); do
+        [ -c "$f" ] || continue
+        $SUDO setfacl -b "$f"
+        n=$((n + 1))
+    done
+    echo "PCIe: BAR files and $n device nodes back to root only"
     exit 0
 fi
 if [ "$mode" = up ]; then

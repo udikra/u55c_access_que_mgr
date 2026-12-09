@@ -50,6 +50,19 @@ GRACE_SEC  = float(os.environ.get('Q55_GRACE_SEC','60'))      # time between the
 DEF_MIN    = 10                                               # default allocation minutes
 LOAD_TIMEOUT_SEC = 900
 SUDO_KEEPALIVE_SEC = 240
+# Card watch : processes that use the card (PCIe functions , and the FT4232H USB device that carries the JTAG
+# and the UARTs) without q55 access are logged , and their user gets a message on their terminal
+WATCH_SEC  = float(os.environ.get('Q55_WATCH_SEC','10'))     # 0 : no card watch
+CARD_PCI   = os.environ.get('Q55_CARD_PCI','0000:4e')         # the card's PCIe bus
+CARD_USB   = os.environ.get('Q55_CARD_USB','0403:6011')       # the card's FT4232H (USB vendor:product)
+CARD_USERS_CMD = os.environ.get('Q55_CARD_USERS_CMD',
+                                ('sudo -n ' if NEED_SUDO else '') + 'python3 ' + HERE + '/card_users.py')
+TTY_WRITE_CMD  = os.environ.get('Q55_TTY_WRITE_CMD',('sudo -n ' if NEED_SUDO else '') + 'tee -a')
+VIOLATION_MSG = ('\r\n*** U55C card: %(user)s , your process %(pid)s (%(comm)s) uses the card without q55 access.\r\n'
+                 '*** Access the card only using the q55 utility:\r\n'
+                 '***    q55 status ; q55 access <bitstream> [-pci] ; ... ; q55 release      (help: q55 -h)\r\n'
+                 '*** The card is held by %(holder)s now: using it without access can break their run\r\n'
+                 '*** and can hang the PCIe link of the machine.\r\n')
 
 #----------------------------------------------------------------------------------------
 
@@ -106,6 +119,9 @@ class Mgr :
       self.done     = False
       self.seq      = 0
       self.started  = time.time()
+      self.dev_owner = '?'     # who has the card's PCIe devices ('?' : unknown , set at the first sync)
+      self.dev_busy  = False   # a grant or revoke runs
+      self.warned    = {}      # pid -> user , card users without access already told
       self.restore_state()
 
    #-------------------------------------------------------------------------------------
@@ -271,6 +287,7 @@ class Mgr :
             if e['pcie'] :
                log('Load output (PCIe):\n' + '\n'.join(l for l in out.splitlines() if l.startswith('PCIe:')))
             self.active = dict(e, loaded_at=time.monotonic())
+            self.dev_owner = e['user'] if e['pcie'] else None
             self.save_state()
             self.event('Loaded %s (requested by %s , allocation %g min%s)' % (e['path'],e['user'],e['t'],
                        ' , PCIe link up , PCIe devices given to %s' % e['user'] if e['pcie'] else ''))
@@ -280,6 +297,7 @@ class Mgr :
                        ' , -pci : the bitstream or the PCIe link bring-up failed' if e['pcie'] else ''))
             # The board state is unknown after a failed load
             self.active = None
+            self.dev_owner = None
             self.save_state()
             for w in [w for w in self.waiters if w['path'] == e['path']] :
                self.event('Access request of %s dropped , its bitstream failed to load' % w['user'])
@@ -287,15 +305,145 @@ class Mgr :
          self.cleanup_spool()
          self.cv.notify_all()
 
-   def pcie_grant(self, user) :
-      # Gives the access holder the card's PCIe devices (they belong to whoever loaded the bitstream)
-      ok, out = self.run_prog(['--pcie-grant',user])
+   #-------------------------------------------------------------------------------------
+   # The card's PCIe devices (BAR files , /dev/xdma*) belong to the access holder , else to the user who
+   # loaded the active bitstream while its allocation window runs , else to nobody (root only)
+
+   def dev_target(self) :
+      if self.holder :
+         return self.holder['user']
+      if self.active and self.window_left() > 0 :
+         return self.active['user']
+      return None
+
+   def sync_devices(self) :
+      # Called with the lock held , after every tick. Starts a grant or a revoke when the owner changes.
+      a = self.active
+      if self.loading or self.dev_busy or self.stopping or not a or not a['pcie'] :
+         return
+      tgt = self.dev_target()
+      if tgt == self.dev_owner :
+         return
+      self.dev_busy = True
+      threading.Thread(target=self.set_devices,args=(tgt,),daemon=True).start()
+
+   def set_devices(self, tgt) :
+      ok, out = self.run_prog(['--pcie-grant',tgt] if tgt else ['--pcie-revoke'])
       with self.cv :
+         self.dev_busy = False
+         self.dev_owner = tgt          # (also after a failure: no retry every second , the event says it)
          if ok :
-            self.event('PCIe devices given to %s' % user)
+            self.event('PCIe devices given to %s' % tgt if tgt else 'PCIe devices back to root only (nobody holds the card)')
          else :
-            log('PCIe grant output:\n' + out.rstrip())
-            self.event('PCIe device permissions for %s FAILED' % user)
+            log('PCIe %s output:\n' % ('grant' if tgt else 'revoke') + out.rstrip())
+            self.event('PCIe device permissions %s FAILED' % ('for ' + tgt if tgt else 'revoke'))
+         self.cv.notify_all()
+
+   #-------------------------------------------------------------------------------------
+   # Card watch : who uses the card without q55 access
+
+   def card_dirs(self) :
+      dirs = []
+      bus = '/sys/bus/pci/devices'
+      for d in sorted(os.listdir(bus)) if os.path.isdir(bus) else [] :
+         if d.startswith(CARD_PCI + ':') :
+            try :
+               with open('%s/%s/vendor' % (bus,d)) as f :
+                  if f.read().strip() == '0x10ee' : dirs.append('%s/%s' % (bus,d))
+            except OSError :
+               pass
+      usb = '/sys/bus/usb/devices'
+      for d in sorted(os.listdir(usb)) if os.path.isdir(usb) else [] :
+         try :
+            with open('%s/%s/idVendor' % (usb,d)) as f : v = f.read().strip()
+            with open('%s/%s/idProduct' % (usb,d)) as f : p = f.read().strip()
+         except OSError :
+            continue
+         if '%s:%s' % (v,p) == CARD_USB :
+            dirs.append('%s/%s' % (usb,d))
+      return dirs
+
+   def allowed_users(self) :
+      # The holder , and the loader while the allocation window runs (q55 prog)
+      u = set()
+      if self.holder : u.add(self.holder['user'])
+      if self.active and self.window_left() > 0 : u.add(self.active['user'])
+      return u
+
+   def check_card_users(self, lines) :
+      # lines : "pid user command" (card_users.py) , taken while nobody loads. Returns the new violations
+      # [(pid , user , comm)] and tells their users. Called with the lock held.
+      allowed = self.allowed_users()
+      new, seen = [], set()
+      for l in lines :
+         p = l.split(None,2)
+         if len(p) < 2 or not p[0].isdigit() :
+            continue
+         pid, user, comm = p[0], p[1], p[2] if len(p) > 2 else '?'
+         try :
+            if pwd.getpwnam(user).pw_uid < 1000 :      # root and system services (udev , ModemManager , ...)
+               continue
+         except KeyError :
+            pass
+         if user in allowed :
+            continue
+         seen.add(pid)
+         if self.warned.get(pid) == user :
+            continue
+         self.warned[pid] = user
+         new.append((pid,user,comm))
+         self.event('WARNING: %s uses the card without q55 access (pid %s %s) , told to use q55' % (user,pid,comm))
+      for pid in [p for p in self.warned if p not in seen] :
+         del self.warned[pid]                          # (closed the card , or got access : tell again next time)
+      h = self.holder['user'] if self.holder else 'nobody'
+      for pid, user, comm in new :
+         threading.Thread(target=self.tell,args=(pid,user,VIOLATION_MSG % dict(user=user,pid=pid,comm=comm,holder=h)),
+                          daemon=True).start()
+      return new
+
+   def ttys(self, pid, user) :
+      # The terminal of the process , else the terminals the user is logged in on
+      try :
+         with open('/proc/%s/stat' % pid) as f :
+            nr = int(f.read().rsplit(')',1)[1].split()[4])
+         if nr :
+            major, minor = (nr >> 8) & 0xfff, (nr & 0xff) | ((nr >> 12) & 0xfff00)
+            if 136 <= major <= 143 :
+               return ['/dev/pts/%d' % ((major - 136)*256 + minor)]
+      except (OSError,ValueError,IndexError) :
+         pass
+      try :
+         out = subprocess.run(['who'],capture_output=True,text=True,timeout=10).stdout
+      except Exception :
+         return []
+      return sorted(set('/dev/' + l.split()[1] for l in out.splitlines() if l.split()[:1] == [user] and len(l.split()) > 1))
+
+   def tell(self, pid, user, msg) :
+      for t in self.ttys(pid,user) :
+         try :
+            subprocess.run(shlex.split(TTY_WRITE_CMD) + [t],input=msg,text=True,stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL,timeout=10)
+         except Exception :
+            pass
+
+   def watcher(self) :
+      while not self.done :
+         time.sleep(WATCH_SEC)
+         with self.cv :
+            if self.loading or self.dev_busy or self.stopping :
+               continue
+         dirs = self.card_dirs()
+         if not dirs :
+            continue
+         try :
+            p = subprocess.run(shlex.split(CARD_USERS_CMD) + dirs,stdin=subprocess.DEVNULL,capture_output=True,
+                               text=True,timeout=60)
+         except Exception as x :
+            log('card watch: %s' % x)
+            continue
+         with self.cv :
+            if not (self.loading or self.dev_busy) :     # (a load or grant started meanwhile: skip this round)
+               self.check_card_users(p.stdout.splitlines())
 
    #-------------------------------------------------------------------------------------
    # Scheduler , called every second and on every queue change , with the lock held
@@ -358,14 +506,13 @@ class Mgr :
             w['granted_at'], w['warned_at'] = now, None
             self.holder = w
             self.event('Access granted to %s (%s , minimum %g min)' % (w['user'],w['path'],w['t']))
-            if self.active['pcie'] and w['user'] != self.active['user'] :
-               threading.Thread(target=self.pcie_grant,args=(w['user'],),daemon=True).start()
             break
 
    def scheduler(self) :
       with self.cv :
          while not self.done :
             self.tick()
+            self.sync_devices()
             self.cv.wait(1.0)
 
    #-------------------------------------------------------------------------------------
@@ -429,6 +576,8 @@ class Mgr :
          L.append(s)
       else :
          L.append('Access holder    : none')
+      if a and a['pcie'] and self.dev_owner != '?' :
+         L.append('PCIe devices     : %s' % (self.dev_owner or 'root only (nobody holds the card)'))
       L.append('Access queue     : %s' % ('empty' if not self.waiters else ''))
       for i,w in enumerate(self.waiters) :
          L.append('   %d. %-10s %g min  waiting %s  %s%s' % (i+1,w['user'],w['t'],dur(now - w['req_at']),w['path'],
@@ -529,8 +678,6 @@ class Mgr :
       now = time.monotonic()
       self.holder = dict(user=user, path=path, t=0, pcie=pcie, req_at=now, granted_at=now, warned_at=None, unreserved=True)
       self.event('Unreserved use granted to %s (%s)' % (user,path))
-      if a['pcie'] and user != a['user'] :
-         threading.Thread(target=self.pcie_grant,args=(user,),daemon=True).start()
       self.cv.notify_all()
       return ('GRANTED (unreserved): use the board now. Your use ends at once , with no notice , when anyone queues '
               'an access or a load : watch q55 status , stop and close the card when you are no longer the holder , '
@@ -618,6 +765,8 @@ def server() :
    srv.listen(16)
    srv.settimeout(1.0)
    threading.Thread(target=mgr.scheduler,daemon=True).start()
+   if WATCH_SEC > 0 :
+      threading.Thread(target=mgr.watcher,daemon=True).start()
    log('U55C queue manager started (pid %d , socket %s , load command %s)' % (os.getpid(),SOCK_PATH,PROG_CMD))
 
    while not mgr.done :

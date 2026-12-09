@@ -46,6 +46,7 @@ You don't need sudo.
 - `q55 status` shows `(PCIe link up)` next to the active bitstream.
 - If the link doesn't come up (for example, the bitstream has no PCIe core), the load shows as `LOAD FAILED`.
 - If someone else holds the board on the same bitstream after you, the PCIe devices are moved to them.
+- When nobody holds the board, the PCIe devices are root only: without access you get "permission denied".
 - If the bitstream is already loaded without `-pci`, a `-pci` request reloads it.
 - The next load of any bitstream takes the PCIe link down again, so the PCIe devices disappear.
 
@@ -117,6 +118,8 @@ Messages you may see when you ask for a bitstream:
 
 - **Always go through `q55 access`.** The board and its devices aren't locked. Use the board only while
   `q55 status` shows you as the access holder. Anyone else who uses it disturbs whoever holds the board.
+  The manager watches the card: if you use it (PCIe devices, JTAG, UART) without access, you get a message on your
+  terminal and a `WARNING` in `q55 status`.
 - **Don't load bitstreams yourself** (Vivado Hardware Manager, `program.sh`). The queue manager wouldn't
   know about the load, and the next user would get the wrong image. Using Vivado for debugging without
   loading a bitstream is fine.

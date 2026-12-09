@@ -92,8 +92,10 @@ The manager log shows the `PCIe:` lines of the bring-up (link status, functions 
 - The XDMA driver must already be loaded (`lsmod | grep xdma`). Without it, the link comes up and the BAR files
   are usable, but there are no `/dev/xdma*` devices. The load output in the manager log warns about this.
 - The PCIe devices follow the access holder. When another user is granted access on a `-pci` bitstream, the manager
-  gives the devices to that user. The previous user's permissions are removed. Every load recreates
-  the devices with root-only permissions.
+  gives the devices to that user. The previous user's permissions are removed. When nobody holds the card (and the
+  loader's allocation window is over), the manager takes them back to root only (`program.sh --pcie-revoke`), so a
+  user without access gets "permission denied". Every load recreates the devices with root-only permissions.
+  `q55 status` shows the owner on the `PCIe devices` line.
 - A `-pci` request for a bitstream that is loaded without the PCIe link counts as a new load (it is reloaded with `-pci`).
   A request without `-pci` is served by a `-pci` load of the same file.
 - `q55 status` shows `(PCIe link up)` next to the active bitstream, and `-pci` next to queued requests.
@@ -258,7 +260,7 @@ If you see `the U55C queue manager is not running`, ask whoever runs the enics a
 | `q55` | The command users run. A short bash wrapper that finds its real location (following the `/usr/local/bin/q55` symlink) and runs `q55.py` from there. See below. |
 | `q55.py` | Queue manager and client (Python 3 standard library only) |
 | `card_users.py` | Lists the processes that have the card open (open files or memory maps of its device nodes and BAR files). `program.sh` runs it as root before it removes the card's PCIe functions, and refuses the load while anyone has the card open. |
-| `program.sh` | JTAG load with PCIe link disable. `--pcie USER` adds the link bring-up after the load; `--pcie-grant USER` and `--pcie-up USER` only hand over the devices or bring the link up (see How it works). `--pcie-only` only takes the link down. Based on u55c_py_access, with `sudo -n` |
+| `program.sh` | JTAG load with PCIe link disable. `--pcie USER` adds the link bring-up after the load; `--pcie-grant USER`, `--pcie-revoke` and `--pcie-up USER` only hand over or take back the devices, or bring the link up (see How it works). `--pcie-only` only takes the link down. Based on u55c_py_access, with `sudo -n` |
 | `jtag_program.tcl` | Vivado Lab JTAG programming |
 
 Why `q55` is a wrapper and not a direct link to `q55.py`: the manager finds `program.sh` next to `q55.py`
@@ -286,9 +288,16 @@ and the exit code reaches the terminal directly.
 - **Loading:** `program.sh` disables the card's PCIe link, then loads the bitstream with
   Vivado Lab (`/tools/Xilinx/2026.1/Vivado_Lab`). For `-pci` requests the manager runs
   `program.sh <bit> --pcie <user>`, which brings the link up again, and on a later access grant
-  `program.sh --pcie-grant <user>`, which only changes the device permissions.
+  `program.sh --pcie-grant <user>`, which only changes the device permissions; when nobody holds the card,
+  `program.sh --pcie-revoke` makes them root only again.
   For recovery, enics can run `program.sh --pcie-up <user>` by hand: it brings the link up and gives
   the devices to the user without loading anything. Do it only when no load is running, since the manager doesn't know about it.
+- **Card watch:** every 10 s (`Q55_WATCH_SEC`, 0: off) the manager runs `card_users.py` on the card's PCIe
+  functions and its FT4232H USB device (`Q55_CARD_USB`, default `0403:6011`: the JTAG and the UARTs `/dev/ttyUSB*`).
+  A process of a user who neither holds the card nor loaded it within its allocation window (system accounts
+  excepted) gets a `WARNING` event, and its user gets a message on the terminal of that process (or on all their
+  logged-in terminals): "Access the card only using the q55 utility". Once per process. JTAG and the UARTs are
+  still open to everyone (udev mode 0666), so this is a warning, not a lock.
 - **Access:** the access queue and the access holder live only in the manager. A client sends one
   request, gets one answer and disconnects. Ending an access only changes the manager's state, and
   user processes are never signalled. The access state isn't saved, so a manager restart drops it.

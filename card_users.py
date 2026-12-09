@@ -3,6 +3,9 @@
 # card's PCIe functions.
 #
 #   card_users.py /sys/bus/pci/devices/0000:4e:00.0 /sys/bus/pci/devices/0000:4e:00.1
+#   card_users.py --nodes DIR ...     prints the device nodes of these sysfs dirs instead (program.sh --pcie-revoke)
+#
+# q55 also runs it on the FT4232H USB device (JTAG + UART) to find card users without q55 access.
 #
 # Prints one line per process : "pid user command". Nothing printed : nobody has the card open.
 #
@@ -98,5 +101,10 @@ def users(devdirs, proc='/proc', dev_root='/dev') :
 
 
 if __name__ == '__main__' :
-   for line in users(sys.argv[1:]) :
-      print(line)
+   if sys.argv[1:2] == ['--nodes'] :
+      # the card's device nodes (/dev paths) , for program.sh --pcie-revoke
+      for p in sorted(dev_nodes(card_files(sys.argv[2:])[0])) :
+         print(p)
+   else :
+      for line in users(sys.argv[1:]) :
+         print(line)
