@@ -140,7 +140,24 @@ class Mgr :
       return a is not None and w['path'] == a['path'] and (a['pcie'] or not w['pcie'])
 
    def loading_msg(self) :
-      return 'Loading %s now , this can take a minute or two' % self.loading['path']
+      return ('WAIT: %s is being loaded now (started %s , %s so far , a load usually takes 1-2 min). '
+              'Run q55 status : you hold the board when your name is on the Access holder line.'
+              % (self.loading['path'],hhmm(self.loading['started_at']),dur(time.monotonic() - self.loading['started_at'])))
+
+   def switch_own(self, user, path, fd, pcie) :
+      # q55 access to another bitstream (or a changed file , or -pci on a link-down load) while the caller holds
+      # the board : the caller's own turn on the current bitstream ends now , instead of making the caller wait out
+      # their own minimum before their load can start. Returns a note for the reply. Called with the lock held.
+      h = self.holder
+      if not h or h['user'] != user :
+         return ''
+      st = os.fstat(fd)
+      if self.same_file(self.active,path,(st.st_size,st.st_mtime_ns),pcie) :
+         return ''
+      self.event('Access of %s ended after %s (%s asked for another bitstream)' % (user,dur(time.monotonic() - h['granted_at']),user))
+      self.holder = None
+      self.cv.notify_all()
+      return 'Your board access on %s ended (you asked for another bitstream)\n' % h['path']
 
    #-------------------------------------------------------------------------------------
 
@@ -330,6 +347,8 @@ class Mgr :
                   self.event('Access request of %s dropped , %s is no longer available to reload' % (w['user'],a['path']))
                   self.waiters.remove(w)
          self.loading = self.loads.pop(0)
+         self.loading['started_at'] = now
+         self.event('Loading %s (requested by %s)' % (self.loading['path'],self.loading['user']))
          threading.Thread(target=self.run_load,args=(self.loading,),daemon=True).start()
          return
 
@@ -388,15 +407,18 @@ class Mgr :
       a = self.active
       if a :
          w = self.window_left()
-         L.append('Active bitstream : %s%s' % (a['path'],' (PCIe link up)' if a['pcie'] else ''))
+         L.append('Active bitstream : %s%s%s' % (a['path'],' (PCIe link up)' if a['pcie'] else '',
+                  ' , being replaced by the load below' if self.loading else ''))
          L.append('                   loaded by %s at %s , %s%s' % (a['user'],hhmm(a['loaded_at']),
                   'allocation window %s left' % dur(w) if w > 0 else 'allocation window over , stays loaded until another load is requested',
                   ' (restored from the previous manager run)' if a.get('restored') else ''))
       else :
          L.append('Active bitstream : none (or unknown)')
       if self.loading :
-         L.append('Loading now      : %s (requested by %s%s)' % (self.loading['path'],self.loading['user'],
-                  ' , -pci' if self.loading['pcie'] else ''))
+         e = self.loading
+         L.append('Loading now      : %s (requested by %s%s)' % (e['path'],e['user'],' , -pci' if e['pcie'] else ''))
+         L.append('                   started %s , %s so far (a load usually takes 1-2 min) , WAIT until it is the '
+                  'Active bitstream' % (hhmm(e['started_at']),dur(now - e['started_at'])))
       h = self.holder
       if h and h.get('unreserved') :
          L.append('Access holder    : %s , since %s , unreserved (q55 use , ends when anyone queues)' % (h['user'],hhmm(h['granted_at'])))
@@ -459,7 +481,11 @@ class Mgr :
                if len(fds) != 1 :
                   raise Refused('no bitstream file received')
                pcie = bool(req.get('pcie'))
-               msg = self.request_load(user,req['path'],fds[0],float(req['t']),pcie)
+               switched = ''
+               if cmd == 'access' :
+                  with self.cv :
+                     switched = self.switch_own(user,req['path'],fds[0],pcie)
+               msg = switched + self.request_load(user,req['path'],fds[0],float(req['t']),pcie)
                if cmd == 'access' :
                   with self.cv :
                      msg = self.access(user,req['path'],float(req['t']),pcie,msg)
@@ -516,7 +542,16 @@ class Mgr :
          raise Refused('the queue manager is shutting down')
       h = self.holder
       if h and h['user'] == user and h['path'] == path and self.fits(dict(h, pcie=pcie)) :
-         return '%s\nYou already hold the board access (since %s)' % (load_msg,hhmm(h['granted_at']))
+         # A leftover access of the caller on this bitstream : it serves this request as it is (no release and
+         # re-access). An unreserved q55 use becomes a reservation of t minutes from now.
+         if h.get('unreserved') :
+            h.pop('unreserved')
+            h['t'], h['granted_at'] = t, time.monotonic()
+            self.event('Unreserved use of %s became an access (%s , minimum %g min)' % (user,path,t))
+         end = ' , it ends in %s (other users wait)' % dur(h['warned_at'] + GRACE_SEC - time.monotonic()) \
+               if h['warned_at'] is not None else ''
+         return ('%s\nGRANTED: you already hold the board access on this bitstream (since %s%s). Use the board , '
+                 'and run q55 release when you are done.' % (load_msg,hhmm(h['granted_at']),end))
       for i,w in enumerate(self.waiters) :
          if w['user'] == user and w['path'] == path :
             w['pcie'] = w['pcie'] or pcie
@@ -533,6 +568,9 @@ class Mgr :
              'Run q55 status to see when you hold the board access.' % (load_msg,self.waiters.index(w)+1))
       if self.loading and self.loading['path'] == path :
          msg += '\n' + self.loading_msg()
+      elif any(e['path'] == path for e in self.loads) :
+         msg += ('\nWAIT: %s is in the load queue , it loads when the board is free (a load takes 1-2 min). '
+                 'Run q55 status to follow it.' % path)
       return msg
 
 #========================================================================================
